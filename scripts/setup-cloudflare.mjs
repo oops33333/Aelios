@@ -248,6 +248,8 @@ function ensureVisibleVars() {
   for (const name of visibleVarNames) {
     const value = process.env[name] || (name === "AI_GATEWAY_BASE_URL" ? process.env.CMP_AI_GATEWAY_BASE_URL : "");
     if (!value) continue;
+    // Do not undo the Qwen migration with the retired free route from an older build.
+    if (name === "SUMMARY_MODEL" && value.trim() === "deepseek/deepseek-v4-flash:free") continue;
     upsertVarFromEnvironment(name, value);
     changed += 1;
   }

@@ -1,3 +1,4 @@
+import { memoryJsonOptions } from "./writePolicy";
 import { callOpenAICompat } from "../proxy/openaiAdapter";
 import type { Env, MessageRecord, OpenAIChatRequest, OpenAIChatResponse } from "../types";
 
@@ -144,6 +145,7 @@ function buildExtractionPrompt(messages: MessageRecord[]): string {
     "- 每条 content 必须是未来对话可直接使用的自然短句。",
     "",
     "不要保存：",
+    "- 任何口令、令牌、密钥和明确要求不要保存的信息",
     "- 普通寒暄",
     "- 临时语气词",
     "- 重复信息",
@@ -210,7 +212,8 @@ export async function extractMemoriesFromMessages(
       }
     ],
     temperature: 0,
-    max_tokens: 900,
+    max_tokens: 1800,
+    ...memoryJsonOptions(model),
     stream: false
   };
 
@@ -221,9 +224,9 @@ export async function extractMemoriesFromMessages(
 
   const parsed = (await response.json()) as OpenAIChatResponse;
   const message = parsed.choices?.[0]?.message as
-    | ({ content?: unknown; reasoning_content?: unknown })
+    | ({ content?: unknown })
     | undefined;
   const content = typeof message?.content === "string" ? message.content.trim() : "";
-  const reasoning = typeof message?.reasoning_content === "string" ? message.reasoning_content.trim() : "";
-  return parseExtraction(content || reasoning);
+  // Private reasoning is never a substitute for the final model response.
+  return parseExtraction(content);
 }

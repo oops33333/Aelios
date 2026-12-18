@@ -3,6 +3,7 @@ import { callOpenAICompat } from "../proxy/openaiAdapter";
 import type { Env, MemoryApiRecord, MemoryRecord, OpenAIChatRequest, OpenAIChatResponse } from "../types";
 import { deleteMemoryEmbedding, upsertMemoryEmbedding } from "./embedding";
 import type { ExtractedMemory } from "./extract";
+import { excludedFromMemory, memoryJsonOptions } from "./writePolicy";
 import { searchMemories } from "./search";
 
 const MERGE_CANDIDATE_TOP_K = 5;
@@ -199,6 +200,7 @@ async function decideMemoryMerge(
     ],
     temperature: 0,
     max_tokens: 700,
+    ...memoryJsonOptions(model),
     stream: false
   };
 
@@ -208,11 +210,10 @@ async function decideMemoryMerge(
 
     const parsed = (await response.json()) as OpenAIChatResponse;
     const message = parsed.choices?.[0]?.message as
-      | ({ content?: unknown; reasoning_content?: unknown })
+      | ({ content?: unknown })
       | undefined;
     const content = typeof message?.content === "string" ? message.content.trim() : "";
-    const reasoning = typeof message?.reasoning_content === "string" ? message.reasoning_content.trim() : "";
-    return parseDecision(content || reasoning) ?? chooseFallbackDecision(incoming, candidates);
+    return parseDecision(content) ?? chooseFallbackDecision(incoming, candidates);
   } catch (error) {
     console.error("memory merge decision failed", error);
     return chooseFallbackDecision(incoming, candidates);
@@ -279,13 +280,18 @@ export async function persistMemoryWithMerge(
     return createNewMemory(env, input);
   }
 
+  if (decision.content && excludedFromMemory(decision.content)) {
+    throw new Error("Unsafe automatic merge");
+  }
   const target = resolveTarget(decision, candidates);
   if (!target || decision.action === "keep_both" || target.pinned || isMirrorRecord(target)) {
     return createNewMemory(env, input);
   }
 
-  const existing = await getMemoryById(env, { namespace: input.namespace, id: target.id });
-  if (!existing || existing.status !== "active" || existing.pinned || isMirrorRecord(existing)) {
+  const existing = await getMemoryById(env, { namespace: input.namespace, id: target.id, strict: true });
+  if (!existing || existing.namespace !== input.namespace || existing.status !== "active" ||
+      existing.archived || existing.pinned || isMirrorRecord(existing) || !existing.id.startsWith("am-") ||
+      existing.content !== target.content || existing.updated_at !== target.updated_at) {
     return createNewMemory(env, input);
   }
 
@@ -310,6 +316,18 @@ export async function persistMemoryWithMerge(
   }
 
   if (decision.action === "supersede") {
+    const replacement = await createNewMemory(env, {
+      ...input,
+      memory: {
+        ...input.memory,
+        type: decision.type ?? input.memory.type,
+        content: decision.content ?? input.memory.content,
+        importance: clampScore(decision.importance, input.memory.importance),
+        confidence: clampScore(decision.confidence, input.memory.confidence),
+        tags: uniqueStrings([...input.memory.tags, ...(decision.tags ?? [])])
+      }
+    });
+
     const superseded = await updateMemory(env, {
       namespace: input.namespace,
       id: existing.id,
@@ -325,17 +343,7 @@ export async function persistMemoryWithMerge(
       }
     }
 
-    return createNewMemory(env, {
-      ...input,
-      memory: {
-        ...input.memory,
-        type: decision.type ?? input.memory.type,
-        content: decision.content ?? input.memory.content,
-        importance: clampScore(decision.importance, input.memory.importance),
-        confidence: clampScore(decision.confidence, input.memory.confidence),
-        tags: uniqueStrings([...input.memory.tags, ...(decision.tags ?? [])])
-      }
-    });
+    return replacement;
   }
 
   return createNewMemory(env, input);

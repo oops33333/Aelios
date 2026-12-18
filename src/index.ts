@@ -10,6 +10,7 @@ import { handleAeliosMemoryMcp } from "./api/aeliosMemoryMcp";
 import { handleModels } from "./api/models";
 import { handleUsage } from "./api/usage";
 import { runDailyMemoryDigest } from "./memory/dailyDigest";
+import { recoverPendingMemories } from "./memory/recovery";
 import { runMemoryRetention } from "./memory/retention";
 import { handleQueueMessage } from "./queue/consumer";
 import type { Env, QueueMessage } from "./types";
@@ -136,15 +137,19 @@ export default {
     }
   },
 
-  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+  async scheduled(controller: ScheduledController, env: Env): Promise<void> {
     const namespace = getDailyDigestNamespace(env);
-    ctx.waitUntil(
-      Promise.all([
-        runDailyMemoryDigestBatches(env, namespace),
-        runMemoryRetention(env, namespace)
-      ]).then(([digest, retention]) => {
-        console.log("scheduled daily memory maintenance", { namespace, digest, retention });
-      })
-    );
+    // Hourly catch-up checks are cheap once the one-time snapshot has drained.
+    // Keep the normal digest and lifecycle schedule at 04:10 Asia/Shanghai.
+    if (controller.cron === "35 * * * *") {
+      await recoverPendingMemories(env, namespace, true);
+      return;
+    }
+    try {
+      const digest = await runDailyMemoryDigestBatches(env, namespace);
+      console.log("scheduled daily memory maintenance", {namespace, digest});
+    } finally {
+      await runMemoryRetention(env, namespace);
+    }
   }
 };

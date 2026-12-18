@@ -28,15 +28,18 @@ export function handleHealth(env: Env): Response {
   const missing_bindings = requiredBindings
     .filter(([, binding]) => !env[binding])
     .map(([name]) => name);
+  const external = !!env.SWEEPY_AUTH?.trim();
   const missing_optional_bindings = optionalBindings
+    .filter(([name]) => name !== "vectorize" || !external)
     .filter(([, binding]) => !env[binding])
     .map(([name]) => name);
   const ok = missing_text_vars.length === 0 && missing_bindings.length === 0;
 
   return json({
     ok,
-    status: ok ? (missing_optional_bindings.length === 0 ? "ok" : "degraded") : "missing_configuration",
+    status: ok ? (missing_optional_bindings.length === 0 && external ? "ok" : "degraded") : "missing_configuration",
     service: "companion-memory-proxy",
+    memory_backend: external ? "aeliosmemory" : "unconfigured",
     missing_text_vars,
     missing_bindings,
     missing_optional_bindings,

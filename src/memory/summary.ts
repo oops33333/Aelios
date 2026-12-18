@@ -1,3 +1,4 @@
+import { eligibleMessages, excludedFromMemory, memoryJsonOptions } from "./writePolicy";
 import { callOpenAICompat } from "../proxy/openaiAdapter";
 import {
   countMessagesAfter,
@@ -138,10 +139,10 @@ export async function maybeUpdateLongTermSummary(
   const newCount = await countMessagesAfter(env.DB, namespace, afterTs);
   if (newCount < SUMMARY_EVERY_N_MESSAGES) return { updated: false };
 
-  const messages = await listRecentMessagesForSummary(env.DB, namespace, SUMMARY_SOURCE_LIMIT);
+  const messages = eligibleMessages(await listRecentMessagesForSummary(env.DB, namespace, SUMMARY_SOURCE_LIMIT));
   if (messages.length === 0) return { updated: false };
 
-  const oldSummary = latest?.content ?? null;
+  const oldSummary = latest?.content && !excludedFromMemory(latest.content) ? latest.content : null;
   const prompt = buildSummaryPrompt(oldSummary, messages);
 
   const request: OpenAIChatRequest = {
@@ -152,6 +153,7 @@ export async function maybeUpdateLongTermSummary(
     ],
     temperature: 0,
     max_tokens: 800,
+    ...memoryJsonOptions(model),
     stream: false,
   };
 
@@ -181,7 +183,7 @@ export async function maybeUpdateLongTermSummary(
   if (typeof content !== "string") return { updated: false };
 
   const sanitized = sanitizeSummary(content);
-  if (!sanitized) return { updated: false };
+  if (!sanitized || excludedFromMemory(sanitized)) return { updated: false };
 
   const truncated =
     sanitized.length <= SUMMARY_MAX_CHARS

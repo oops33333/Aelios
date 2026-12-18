@@ -9,7 +9,6 @@
  */
 
 import type { Env, MemoryRecord } from "../types";
-import { nowIso } from "../utils/time";
 
 // ─── HTTP helpers ───
 
@@ -29,6 +28,8 @@ async function memoryApiFetch(env: Env, path: string, init?: RequestInit): Promi
   const base = memoryApiBase(env);
   return fetch(`${base}${path}`, {
     ...init,
+    redirect: "manual",
+    signal: init?.signal ?? AbortSignal.timeout(30_000),
     headers: { ...memoryApiHeaders(env), ...(init?.headers || {}) },
   });
 }
@@ -117,6 +118,7 @@ export interface CreateMemoryInput {
 }
 
 export interface ListMemoryFilters {
+  strict?: boolean;
   namespace: string;
   type?: string;
   status?: string;
@@ -167,39 +169,13 @@ export async function createMemory(env: Env, input: CreateMemoryInput): Promise<
     body: JSON.stringify(body),
   });
 
-  if (!res.ok) {
-    console.error("aeliosmemory createMemory failed", res.status, await res.text());
-    // 返回一个占位记录，不阻断上游流程
-    const now = nowIso();
-    return {
-      id: `err_${Date.now()}`,
-      namespace: input.namespace,
-      type: input.type,
-      content: input.content,
-      summary: input.summary ?? null,
-      importance: input.importance ?? 0.5,
-      confidence: input.confidence ?? 0.8,
-      status: "active",
-      pinned: input.pinned ? 1 : 0,
-      tags: JSON.stringify(input.tags ?? []),
-      source: input.source ?? null,
-      source_message_ids: "[]",
-      vector_id: null,
-      last_recalled_at: null,
-      recall_count: 0,
-      created_at: now,
-      updated_at: now,
-      expires_at: null,
-      archived: false,
-      archived_at: null,
-      last_injected_at: null,
-      injection_count: 0,
-      retention_class: "normal",
-      retention_protected_at: null,
-    };
-  }
-
+  if (!res.ok) throw new Error(`Memory create failed (HTTP ${res.status})`);
   const data = (await res.json()) as { ok: boolean; memory: ApiMemory };
+  if (data?.ok !== true || !data.memory?.id?.startsWith("am-") ||
+      data.memory.namespace !== body.namespace || data.memory.status !== body.status ||
+      data.memory.content?.trim() !== body.content.trim()) {
+    throw new Error("Memory creation not confirmed");
+  }
   return apiToRecord(data.memory);
 }
 
@@ -218,11 +194,15 @@ export async function listMemoriesPage(env: Env, filters: ListMemoryFilters): Pr
   const res = await memoryApiFetch(env, `/api/memories?${params.join("&")}`);
 
   if (!res.ok) {
+    if (filters.strict) throw new Error(`Memory list failed (HTTP ${res.status})`);
     console.error("aeliosmemory listMemories failed", res.status);
     return { records: [], hasMore: false, nextOffset: null };
   }
 
   const all = (await res.json()) as ApiMemory[];
+  if (filters.strict && (!Array.isArray(all) || all.some(row => !row?.id || !row.namespace || typeof row.content !== "string"))) {
+    throw new Error("Invalid memory list");
+  }
   const sliced = all.slice(offset, offset + limit + 1);
   const records = sliced.slice(0, limit).map(apiToRecord);
 
@@ -243,12 +223,17 @@ export async function listMemories(env: Env, filters: ListMemoryFilters): Promis
  */
 export async function getMemoryById(
   env: Env,
-  input: { namespace: string; id: string }
+  input: { namespace: string; id: string; strict?: boolean }
 ): Promise<MemoryRecord | null> {
   const res = await memoryApiFetch(env, `/api/memories/${encodeURIComponent(input.id)}`);
-  if (!res.ok) return null;
+  if (!res.ok) {
+    if (input.strict && res.status !== 404) throw new Error(`Memory lookup failed (HTTP ${res.status})`);
+    return null;
+  }
 
   const record = (await res.json()) as ApiMemory;
+  if (input.strict && (record?.id !== input.id || !record.namespace ||
+      !record.status || typeof record.content !== "string")) throw new Error("Invalid memory lookup");
   return apiToRecord(record);
 }
 
@@ -301,12 +286,13 @@ export async function updateMemory(
     body: JSON.stringify(body),
   });
 
-  if (!res.ok) {
-    console.error("aeliosmemory updateMemory failed", res.status, await res.text());
-    return getMemoryById(env, input);
-  }
-
+  if (!res.ok) throw new Error(`Memory update failed (HTTP ${res.status})`);
   const updated = (await res.json()) as ApiMemory;
+  if (updated?.id !== input.id || updated.namespace !== input.namespace ||
+      (input.patch.content !== undefined && updated.content?.trim() !== input.patch.content.trim()) ||
+      (input.patch.status !== undefined && updated.status !== input.patch.status)) {
+    throw new Error("Memory update not confirmed");
+  }
   return apiToRecord(updated);
 }
 
@@ -336,6 +322,7 @@ export async function searchMemoriesByText(
     types?: string[];
     limit: number;
     purpose?: "semantic" | "recall";
+    strict?: boolean;
   }
 ): Promise<Array<MemoryRecord & {
   score: number;
@@ -353,13 +340,19 @@ export async function searchMemoriesByText(
   );
 
   if (!res.ok) {
+    if (input.strict) throw new Error(`Memory search failed (HTTP ${res.status})`);
     console.error("aeliosmemory search failed", res.status);
     return [];
   }
 
   const results = (await res.json()) as ApiMemory[];
-
-  return results.slice(0, input.limit).map((r) => {
+  if (input.strict && (!Array.isArray(results) || results.some(r => !r?.id || !r.namespace || typeof r.content !== "string"))) {
+    throw new Error("Invalid memory search response");
+  }
+  return results.filter(r => (r.namespace === input.namespace ||
+      (input.namespace === "default" && r.namespace === "sweepy-mirror")) &&
+      (!input.types?.length || input.types.includes(r.type)))
+    .slice(0, input.limit).map((r) => {
     // Rolling-deploy compatibility: older servers only returned score/similarity.
     const rawSimilarity = r.raw_similarity ?? r.similarity ?? r.score ?? 0.7;
     const recallScore = r.recall_score ?? r.score ?? rawSimilarity;

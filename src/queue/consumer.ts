@@ -1,3 +1,4 @@
+import { recoverPendingMemories } from "../memory/recovery";
 import { runMemoryRetention } from "../memory/retention";
 import { maybeUpdateLongTermSummary } from "../memory/summary";
 import type { Env, QueueMessage } from "../types";
@@ -16,7 +17,12 @@ export async function handleQueueMessage(message: QueueMessage, env: Env): Promi
       }
       return;
     case "retention":
-      await runMemoryRetention(env, message.namespace);
+      // Drain a bounded page on activity rather than waiting for the next cron.
+      try {
+        await recoverPendingMemories(env, message.namespace);
+      } finally {
+        await runMemoryRetention(env, message.namespace);
+      }
       return;
   }
 }

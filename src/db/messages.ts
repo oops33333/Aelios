@@ -163,30 +163,15 @@ export async function getMessagesByIds(
   return result.results ?? [];
 }
 
-export async function countMessagesAfterTimestamp(
-  db: D1Database,
-  namespace: string,
-  afterCreatedAt: string | null
-): Promise<number> {
-  if (!afterCreatedAt) {
-    const row = await db
-      .prepare(
-        `SELECT COUNT(*) as cnt FROM messages
-         WHERE namespace = ? AND role IN ('user', 'assistant')`
-      )
-      .bind(namespace)
-      .first<{ cnt: number }>();
-    return row?.cnt ?? 0;
-  }
-
-  const row = await db
-    .prepare(
-      `SELECT COUNT(*) as cnt FROM messages
-       WHERE namespace = ? AND role IN ('user', 'assistant') AND created_at > ?`
-    )
-    .bind(namespace, afterCreatedAt)
-    .first<{ cnt: number }>();
-  return row?.cnt ?? 0;
+// Legacy cursors are bare ISO timestamps. A second key avoids dropping rows
+// created in the same millisecond when a page ends partway through a group.
+function afterCursor(cursor: string | null | undefined, binds: unknown[]): string {
+  if (!cursor) return "";
+  const [time, id] = cursor.split("|");
+  binds.push(time);
+  if (!id) return " AND created_at > ?";
+  binds.push(id);
+  return " AND (created_at, id) > (?, ?)";
 }
 
 export async function listMessagesByNamespace(
@@ -200,12 +185,7 @@ export async function listMessagesByNamespace(
              WHERE namespace = ? AND role IN ('user', 'assistant')`;
   const binds: unknown[] = [namespace];
 
-  if (afterCreatedAt) {
-    sql += ` AND created_at > ?`;
-    binds.push(afterCreatedAt);
-  }
-
-  sql += ` ORDER BY created_at ASC LIMIT ?`;
+  sql += afterCursor(afterCreatedAt, binds) + " ORDER BY created_at, id LIMIT ?";
   binds.push(limit);
 
   const result = await db.prepare(sql).bind(...binds).all<MessageRecord>();
@@ -230,12 +210,7 @@ export async function listMessagesByNamespaceInRange(
                AND created_at < ?`;
   const binds: unknown[] = [input.namespace, input.startCreatedAt, input.endCreatedAt];
 
-  if (input.afterCreatedAt) {
-    sql += ` AND created_at > ?`;
-    binds.push(input.afterCreatedAt);
-  }
-
-  sql += ` ORDER BY created_at ASC LIMIT ?`;
+  sql += afterCursor(input.afterCreatedAt, binds) + " ORDER BY created_at, id LIMIT ?";
   binds.push(input.limit);
 
   const result = await db.prepare(sql).bind(...binds).all<MessageRecord>();

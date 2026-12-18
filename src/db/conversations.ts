@@ -32,7 +32,8 @@ export async function setProcessingCursor(
   await db
     .prepare(
       `INSERT INTO processing_cursors (name, value, updated_at) VALUES (?, ?, ?)
-       ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+       ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+       WHERE excluded.value > processing_cursors.value`
     )
     .bind(name, value, now)
     .run();

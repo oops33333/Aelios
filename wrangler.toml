@@ -5,7 +5,7 @@ compatibility_date = "2026-04-01"
 keep_vars = true
 
 [triggers]
-crons = ["10 20 * * *"]
+crons = ["10 20 * * *", "35 * * * *"]
 
 [vars]
 CLOUDFLARE_API_TOKEN = ""
@@ -16,8 +16,8 @@ ALLOW_MODEL_PASSTHROUGH = "true"
 # OpenRouter 格式的模型名称
 # 聊天主模型（$0.435/M input, $0.87/M output）
 CHAT_MODEL = "deepseek/deepseek-v4-pro"
-# 记忆提取/整理用的模型（免费，省钱）
-SUMMARY_MODEL = "deepseek/deepseek-v4-flash:free"
+# 记忆提取、摘要与补录共用的模型（按量计费）
+SUMMARY_MODEL = "qwen/qwen3.7-flash"
 # 视觉模型
 VISION_MODEL = "qwen/qwen3.7-flash"
 
