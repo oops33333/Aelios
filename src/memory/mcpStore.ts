@@ -183,7 +183,7 @@ async function requestMemory(
       method,
       headers: { "content-type": "application/json", authorization },
       ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      redirect: "error",
+      redirect: "manual",
       signal: controller.signal
     });
     if (!response.ok) {
