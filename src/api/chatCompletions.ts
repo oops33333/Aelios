@@ -13,13 +13,16 @@ import { assemble } from "../assembler/assemble";
 import { PERSONA_MEMORY_TYPES } from "../assembler/types";
 import { enqueueMemoryMaintenanceIfNeeded, enqueueRetentionIfNeeded } from "../queue/producer";
 import {
+  type AnthropicRequest,
   buildAnthropicNativeRequest,
   buildAnthropicRequestFromAssembled,
   callAnthropicNative,
   getAnthropicCacheMode,
   parseAnthropicNonStream
 } from "../proxy/anthropicAdapter";
-import { loadHeartbeatBody, makeReplayable, storeHeartbeatBody } from "../proxy/heartbeatPrefix";
+import {
+  invalidateHeartbeat, loadHeartbeatBody, makeReplayable, replayFingerprint, skipHeartbeat, storeHeartbeatBody
+} from "../proxy/heartbeatPrefix";
 import { buildOpenAICompatRequest, buildOpenAIRequestFromAssembled, callOpenAICompat } from "../proxy/openaiAdapter";
 import { classifyProvider, isFable5Model, resolveTargetModel } from "../proxy/resolveModel";
 import { streamAnthropicToOpenAI } from "../proxy/streamAnthropic";
@@ -291,20 +294,9 @@ export async function handleChatCompletions(
   const isHeartbeat = request.headers.get("x-heartbeat") === "true";
   const requestReceivedAt = Date.now();
 
-  if (isHeartbeat) {
-    // 心跳不保存聊天消息，也不走流式；仅记录用量供费用查询。
-    body = { ...body, stream: false };
-
-    // 用最近一次真实请求的客户端 body 顶替裸 ping，下方走与真实请求完全
-    // 相同的拼装管线（共用消息模板）：拼装结构随代码演进，心跳前缀永远
-    // 与下一轮真实请求同构。发送前经 makeReplayable 截断到最后锚点并压
-    // max_tokens。无存储时保持裸 ping 旧路径。
-    const storedBody = await loadHeartbeatBody(env, auth.profile.namespace);
-    if (storedBody) {
-      body = { ...storedBody, stream: false };
-      console.log("[heartbeat] rebuilding from stored client body,", body.messages.length, "messages");
-    }
-  }
+  const snapshot = isHeartbeat ? await loadHeartbeatBody(env, auth.profile.namespace) : null;
+  if (isHeartbeat && !snapshot) return skipHeartbeat("no_safe_snapshot");
+  if (snapshot) body = { ...snapshot.body, stream: false };
 
   let targetModel: string;
   try {
@@ -316,15 +308,14 @@ export async function handleChatCompletions(
 
   const provider = classifyProvider(targetModel);
 
-  if (isHeartbeat && provider !== "anthropic") {
-    // 缓存保活只对 Anthropic 有意义；万一模型映射改到别家，
-    // 存储的完整历史不该在这里跑出一次全价生成
-    body = { ...body, max_tokens: 8 };
+  if (snapshot && (provider !== "anthropic" || snapshot.targetModel !== targetModel ||
+      env.ANTHROPIC_CACHE_ENABLED === "false" || env.ANTHROPIC_ROLLING_CACHE_ENABLED === "false")) {
+    return skipHeartbeat("route_or_cache_changed");
   }
 
   let visionOutput: string | null = null;
   const userImageParts = getLastUserVisionImageParts(body);
-  if (hasNonToolVisionImageContent(body) && env.VISION_MODEL) {
+  if (!isHeartbeat && hasNonToolVisionImageContent(body) && env.VISION_MODEL) {
     if (userImageParts.length > 0) {
       try {
         const visionRes = await callOpenAICompat(
@@ -406,20 +397,30 @@ export async function handleChatCompletions(
   const userQuery = extractLastUserText(body.messages);
   const memoryQuery = visionOutput ? `${userQuery}\n${visionOutput}`.slice(0, 500) : userQuery;
   const [compressResult, memorySelection, pinnedPersonaMemories, latestSummary, fetchedReminders] = await Promise.all([
-    prepareHistoryForTargetModel(env, body.messages, auth.profile.namespace, targetModel),
-    selectMemoriesForInjection(env, { profile: auth.profile, query: memoryQuery }),
+    snapshot ? null : prepareHistoryForTargetModel(env, body.messages, auth.profile.namespace, targetModel),
+    snapshot ? { memories: [], commitMemoryIds: [] } : selectMemoriesForInjection(env, { profile: auth.profile, query: memoryQuery }),
     fetchPinnedPersonaMemories(env, auth.profile.namespace),
     getLatestSummary(env.DB, auth.profile.namespace),
     isHeartbeat ? Promise.resolve([]) : fetchSweepyReminders(env),
   ]);
+  // Both first-segment and partial failures used to send the uncompressed
+  // remainder to Claude. Keep completed D1 segments for the next retry.
+  if (provider === "anthropic" && compressResult?.failedSegment != null) {
+    await invalidateHeartbeat(env, auth.profile.namespace, "compression failed");
+    return openAiError(
+      "历史压缩失败，已暂停向 Claude 发送请求以避免高额费用。请检查压缩服务余额或状态后重试。",
+      422, "history_compression_failed"
+    );
+  }
+
   const memories = memorySelection.memories;
   const reminders = await claimDailyReminders(env, auth.profile.namespace, fetchedReminders);
 
   // If compression happened, use trimmed messages for the assembler
-  const assemblerBody = compressResult.summary
+  const assemblerBody = compressResult?.summary
     ? { ...body, messages: compressResult.messages }
     : body;
-  const compressedSummary = compressResult.summary;
+  const compressedSummary = snapshot?.summary ?? compressResult?.summary ?? null;
   // 回退路径（历史含 tool 消息时）同样必须吃到压缩结果，否则完整历史原样上行；
   // 摘要注入消息区头部而非 system，见 injectCompressedSummary。
   const fallbackBody = compressedSummary
@@ -428,30 +429,20 @@ export async function handleChatCompletions(
   const summaryEntry = latestSummary ? { content: latestSummary.content } : null;
 
   let upstream: Response;
+  let anthropicRequest: AnthropicRequest | undefined;
   let clientSystemHash: string | null = null;
   let cacheAnchorBlock: string | null = null;
   try {
     if (provider === "anthropic") {
-      if (!isHeartbeat) {
-        // 存客户端原始 body（vision 剥离后、压缩前），不存组装成品：
-        // 心跳重建走同一条管线，结构变更不再搁浅，见 heartbeatPrefix.ts
-        ctx.waitUntil(storeHeartbeatBody(env, auth.profile.namespace, body));
-      }
       if (hasToolContent(assemblerBody)) {
         // Tool messages / tool_calls not yet supported by assembler — fall back
-        const anthropicRequest = await buildAnthropicNativeRequest(fallbackBody, {
+        anthropicRequest = await buildAnthropicNativeRequest(fallbackBody, {
           env,
           targetModel,
           namespace: auth.profile.namespace,
           memories,
           reminders
         });
-        appendMessageGapReminder(anthropicRequest, messageGapReminder);
-        upstream = await callAnthropicNative(
-          env,
-          isHeartbeat ? makeReplayable(anthropicRequest) : anthropicRequest,
-          targetModel
-        );
       } else {
         const assembled = assemble({
           request: assemblerBody,
@@ -467,14 +458,17 @@ export async function handleChatCompletions(
         // NOTE: Anthropic adapter stringifies structured content (image_url etc.)
         // as a temporary fallback; native Anthropic image support will be added
         // when the vision pipeline is wired in.
-        const anthropicRequest = buildAnthropicRequestFromAssembled(body, targetModel, assembled, env);
-        appendMessageGapReminder(anthropicRequest, messageGapReminder);
-        upstream = await callAnthropicNative(
-          env,
-          isHeartbeat ? makeReplayable(anthropicRequest) : anthropicRequest,
-          targetModel
-        );
+        anthropicRequest = buildAnthropicRequestFromAssembled(assemblerBody, targetModel, assembled, env);
       }
+      appendMessageGapReminder(anthropicRequest, messageGapReminder);
+      if (snapshot) {
+        const replay = makeReplayable(anthropicRequest);
+        if (await replayFingerprint(replay) !== snapshot.prefixHash) {
+          return skipHeartbeat("oversized_or_changed_prefix");
+        }
+        anthropicRequest = replay;
+      }
+      upstream = await callAnthropicNative(env, anthropicRequest, targetModel);
     } else {
       if (hasToolContent(assemblerBody)) {
         // Tool messages / tool_calls not yet supported by assembler — fall back
@@ -520,6 +514,12 @@ export async function handleChatCompletions(
         "content-type": upstream.headers.get("content-type") || "application/json; charset=utf-8"
       }
     });
+  }
+
+  if (!isHeartbeat && anthropicRequest) {
+    ctx.waitUntil(storeHeartbeatBody(
+      env, auth.profile.namespace, assemblerBody, compressedSummary, targetModel, anthropicRequest
+    ));
   }
 
   // 只有成功送达上游 prompt 的最终动态记忆才计活跃。候选搜索、静态

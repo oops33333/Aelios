@@ -1,35 +1,14 @@
 /**
- * heartbeatPrefix — 存储最近一次真实请求的客户端原始 body，心跳时经由与
- * 真实请求完全相同的拼装管线重建请求（共用同一个消息模板）。
- *
- * 旧方案是把组装好的 Anthropic 请求体逐字节存储、心跳时原样重放。字节重放
- * 在稳态下最优（精确刷新上一轮写下的缓存条目），但拼装结构一变（部署新块序、
- * 改 prompt 模板），存储的旧字节就成了孤儿：心跳整夜按废前缀空转，直到下一次
- * 真实对话覆盖存储才自愈。2026-07-11 实测：8ce0d87 重排块序部署后，
- * 19:11–03:28 UTC 七跳心跳刷的全是旧结构前缀，真实请求一次也用不上。
- *
- * 现方案存「原料」不存「成品」：真实请求进 anthropic 分支时把客户端 body
- * （vision 剥离后、压缩前）存入 D1；心跳到来时取出顶替裸 ping，从管线头部
- * 灌入——压缩查 D1 缓存、persona/summary 现取、同一套 BLOCK_ORDER 组装。
- * 代码怎么演进，心跳前缀跟着怎么变，永不掉队；部署后第一跳还能抢在真实
- * 对话之前把新结构的前缀写热。
- *
- * 稳态字节一致性：压缩按 (消息, COMPRESS_PROMPT_VERSION) 命中 D1 缓存，
- * persona/summary 只在写库时变化，RAG 查询词取自同一条末条用户消息——
- * 两次真实对话之间无写入则重建结果逐字节等于上一轮，成本仍是 0.1x 缓存读。
- *
- * 2026-07-08 的教训（thinking / tool_choice 属于缓存键，重放不得剥除或
- * 另配一套）在此方案下自动满足：参数派生走的就是真实管线那一份代码。
- * 发送前仅做三处最小覆盖，见 makeReplayable。
+ * 保活只读取最近一次成功请求的压缩摘要和近期消息，沿用真实请求的模板重建。
+ * 旧版全量历史没有版本号，升级后直接跳过，等下一次正常对话生成新快照。
  */
-
-import { getCacheEntry, parseCacheEntryValue, putCacheEntry } from "../db/cacheEntries";
+import { deleteCacheEntry, getCacheEntry, parseCacheEntryValue, putCacheEntry } from "../db/cacheEntries";
 import type { AnthropicRequest } from "./anthropicAdapter";
 import type { Env, OpenAIChatRequest } from "../types";
 
 const BODY_KEY = "heartbeat:client_body";
-// D1 单值上限 2MB，留出余量
-const MAX_STORED_BYTES = 1_500_000;
+// Both the saved input and the final replay (including system and tools) must fit.
+const MAX_REPLAY_BYTES = 128 * 1024;
 const STORE_TTL_SECONDS = 7 * 24 * 3600;
 // 锚点后的收尾指令：只为缩短 thinking 与回复，内容不进缓存前缀。
 // 措辞要机械化：情感对话语境会诱使模型长考，实测「无需思考」压不住。
@@ -38,57 +17,80 @@ const REPLAY_NOTE = "[自动化缓存保活探针，非真实对话，请勿处�
 type AnthropicMessage = AnthropicRequest["messages"][number];
 
 interface StoredHeartbeatBody {
+  version: 2;
+  targetModel: string;
   body: OpenAIChatRequest;
+  summary: string | null;
+  prefixHash: string;
 }
 
-/**
- * 真实请求发出前调用（ctx.waitUntil，非阻塞）。只在 anthropic 分支挂载——
- * 缓存保活只对 Anthropic 有意义，也保证心跳重建时模型解析回同一提供方。
- */
+function fits(text: string): boolean {
+  return text.length <= MAX_REPLAY_BYTES && new TextEncoder().encode(text).byteLength <= MAX_REPLAY_BYTES;
+}
+
+// Compare the actual bounded replay, after stripping per-turn suffixes. Do not
+// pre-warm a different prompt after a deployment, tool change or persona edit.
+export async function replayFingerprint(request: AnthropicRequest): Promise<string | null> {
+  if (!request.messages.some(m => m.content.some(b => "cache_control" in b && b.cache_control))) return null;
+  const serialized = JSON.stringify(request);
+  if (!fits(serialized)) return null;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(serialized));
+  return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, "0")).join("");
+}
+
+export async function invalidateHeartbeat(env: Env, namespace: string, reason: string): Promise<void> {
+  console.log(`[heartbeat] disabled for this snapshot: ${reason}`);
+  try {
+    await deleteCacheEntry(env.DB, { namespace, key: BODY_KEY });
+  } catch {
+    console.error("[heartbeat] could not invalidate snapshot");
+  }
+}
+
 export async function storeHeartbeatBody(
-  env: Env,
-  namespace: string,
-  body: OpenAIChatRequest
+  env: Env, namespace: string, body: OpenAIChatRequest, summary: string | null,
+  targetModel: string, request: AnthropicRequest
 ): Promise<void> {
   try {
-    const value: StoredHeartbeatBody = { body: { ...body, stream: false } };
-    const serialized = JSON.stringify(value);
-    if (serialized.length > MAX_STORED_BYTES) {
-      console.log("[heartbeat] client body too large to store:", serialized.length);
-      return;
+    const prefixHash = await replayFingerprint(makeReplayable(request));
+    if (!prefixHash) return invalidateHeartbeat(env, namespace, "no anchor or replay too large");
+    const value: StoredHeartbeatBody = {
+      version: 2, targetModel, summary, prefixHash, body: { ...body, stream: false },
+    };
+    if (!fits(JSON.stringify(value))) {
+      return invalidateHeartbeat(env, namespace, "snapshot too large");
     }
-
     await putCacheEntry(env.DB, {
-      namespace,
-      key: BODY_KEY,
-      value,
-      contentType: "application/json",
-      tags: ["heartbeat"],
-      ttlSeconds: STORE_TTL_SECONDS
+      namespace, key: BODY_KEY, value, contentType: "application/json",
+      tags: ["heartbeat"], ttlSeconds: STORE_TTL_SECONDS,
     });
-  } catch (error) {
-    console.error("[heartbeat] store body failed", error);
+  } catch {
+    await invalidateHeartbeat(env, namespace, "snapshot write failed");
   }
 }
 
-/**
- * 心跳到来时取出存储的客户端 body。没有存储或解析失败返回 null，
- * 调用方保持裸 ping 旧路径。
- */
-export async function loadHeartbeatBody(env: Env, namespace: string): Promise<OpenAIChatRequest | null> {
+export async function loadHeartbeatBody(env: Env, namespace: string): Promise<StoredHeartbeatBody | null> {
   try {
     const record = await getCacheEntry(env.DB, { namespace, key: BODY_KEY });
-    if (!record) return null;
-
+    if (!record?.value_json || !fits(record.value_json)) return null;
     const value = parseCacheEntryValue(record) as StoredHeartbeatBody | null;
-    if (!value || typeof value !== "object" || !value.body || !Array.isArray(value.body.messages)) {
-      return null;
-    }
-    return value.body;
-  } catch (error) {
-    console.error("[heartbeat] load body failed", error);
+    if (value?.version !== 2 || !Array.isArray(value.body?.messages) || !value.body.messages.length ||
+        typeof value.targetModel !== "string" || typeof value.prefixHash !== "string" ||
+        (value.summary !== null && typeof value.summary !== "string")) return null;
+    return value;
+  } catch {
+    console.error("[heartbeat] snapshot read failed");
     return null;
   }
+}
+
+export function skipHeartbeat(reason: string): Response {
+  console.log(`[heartbeat] skipped: ${reason}`);
+  return Response.json({
+    object: "chat.completion", heartbeat: { skipped: true, reason },
+    choices: [{ index: 0, message: { role: "assistant", content: "" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  }, { headers: { "x-heartbeat-skipped": reason } });
 }
 
 /**

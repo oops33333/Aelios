@@ -66,6 +66,8 @@ function isEnabled(env: Env): boolean {
 // ---------------------------------------------------------------------------
 
 export interface CompressResult {
+  /** A partial summary still leaves uncompressed history behind. */
+  failedSegment?: number;
   summary: string | null;
   messages: OpenAIChatMessage[];
   meta: {
@@ -204,7 +206,10 @@ export async function compressHistoryIfNeeded(
       console.log(`[compress] segment ${seg} compressed OK, summary length=${summary.length}`);
       segmentsComputed++;
     } catch (error) {
-      console.error(`[compress] segment ${seg} failed:`, error);
+      // Workers may strip Error.message. Log only our own status, never the response body.
+      const reason = error instanceof Error && /^Compress model returned (?:[0-9]{3}|empty content|only thinking content)$/.test(error.message)
+        ? error.message : "upstream error";
+      console.error(`[compress] segment ${seg} failed: ${reason}`);
 
       // 已有前序段摘要时，沿用最后成功结果，并把裁剪边界退回该段末尾。
       // 失败段及之后的消息保留原文，避免丢消息，也避免整段历史重新上行。
@@ -223,6 +228,7 @@ export async function compressHistoryIfNeeded(
         );
 
         return {
+          failedSegment: seg,
           summary,
           messages: [...systemMessages, ...partialRecent],
           meta: {
@@ -238,7 +244,7 @@ export async function compressHistoryIfNeeded(
       }
 
       // 第一段就失败、没有任何可沿用摘要时，只能保留完整历史。
-      return { ...noopResult, meta: { ...noopResult.meta, original_count: chatMessages.length, kept_count: chatMessages.length } };
+      return { ...noopResult, failedSegment: seg };
     }
 
     // 写缓存（非阻塞）
@@ -453,7 +459,10 @@ async function callCompressModel(
         max_tokens: maxTokens,
       });
       const text = (result as any)?.response ?? "";
-      if (typeof text === "string" && text.trim()) return enforceMaxChars(stripThinkingBlocks(text), maxChars);
+      if (typeof text === "string" && text.trim()) {
+        const stripped = stripThinkingBlocks(text);
+        if (stripped) return enforceMaxChars(stripped, maxChars);
+      }
     } catch {
       // Workers AI 失败则 fallback 到 OpenAI compat
     }
