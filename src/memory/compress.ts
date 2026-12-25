@@ -20,8 +20,9 @@
  */
 
 import { getCacheEntry, putCacheEntry, parseCacheEntryValue } from "../db/cacheEntries";
+import { CompressionFailure, CompressionRoute, readCompressionResult } from "./compressionRetry";
 import { callOpenAICompat } from "../proxy/openaiAdapter";
-import type { Env, OpenAIChatMessage } from "../types";
+import type { Env, OpenAIChatMessage, OpenAIChatRequest } from "../types";
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -68,6 +69,7 @@ function isEnabled(env: Env): boolean {
 export interface CompressResult {
   /** A partial summary still leaves uncompressed history behind. */
   failedSegment?: number;
+  failureHint?: string;
   summary: string | null;
   messages: OpenAIChatMessage[];
   meta: {
@@ -195,20 +197,23 @@ export async function compressHistoryIfNeeded(
   summary = lastCachedSummary;
   cacheHit = false;
 
+  const route = new CompressionRoute(getCompressModel(env), env.HISTORY_COMPRESS_FALLBACK_MODEL);
   for (let seg = lastCachedSeg + 1; seg <= completeWindows; seg++) {
     const segStart = (seg - 1) * windowSize;
     const segEnd = seg * windowSize;
     const segMessages = chatMessages.slice(segStart, segEnd);
 
     try {
-      console.log(`[compress] calling model for segment ${seg}, model=${getCompressModel(env)}`);
-      summary = await callCompressModel(env, segMessages, summary);
+      const previous = summary;
+      summary = await route.run(seg, (model, signal) => {
+        console.log(`[compress] calling model for segment ${seg}, model=${model}`);
+        return callCompressModel(env, segMessages, previous, model, signal);
+      });
       console.log(`[compress] segment ${seg} compressed OK, summary length=${summary.length}`);
       segmentsComputed++;
     } catch (error) {
-      // Workers may strip Error.message. Log only our own status, never the response body.
-      const reason = error instanceof Error && /^Compress model returned (?:[0-9]{3}|empty content|only thinking content)$/.test(error.message)
-        ? error.message : "upstream error";
+      const reason = error instanceof CompressionFailure ? error.message : "upstream error";
+      const failureHint = error instanceof CompressionFailure ? error.hint : undefined;
       console.error(`[compress] segment ${seg} failed: ${reason}`);
 
       // 已有前序段摘要时，沿用最后成功结果，并把裁剪边界退回该段末尾。
@@ -229,6 +234,7 @@ export async function compressHistoryIfNeeded(
 
         return {
           failedSegment: seg,
+          failureHint,
           summary,
           messages: [...systemMessages, ...partialRecent],
           meta: {
@@ -244,7 +250,7 @@ export async function compressHistoryIfNeeded(
       }
 
       // 第一段就失败、没有任何可沿用摘要时，只能保留完整历史。
-      return { ...noopResult, failedSegment: seg };
+      return { ...noopResult, failedSegment: seg, failureHint };
     }
 
     // 写缓存（非阻塞）
@@ -307,7 +313,7 @@ function stripThinkingBlocks(text: string): string {
   if (/<\/think(?:ing)?>/i.test(out)) {
     out = out.replace(/^[\s\S]*?<\/think(?:ing)?>\s*/i, "");
   }
-  return out.trim();
+  return out.replace(/<think(?:ing)?>[\s\S]*$/i, "").trim();
 }
 
 function buildSegmentCacheKey(
@@ -397,9 +403,10 @@ function enforceMaxChars(text: string, maxChars: number): string {
 async function callCompressModel(
   env: Env,
   messages: OpenAIChatMessage[],
-  previousSummary: string | null = null
+  previousSummary: string | null,
+  model: string,
+  signal: AbortSignal,
 ): Promise<string> {
-  const model = getCompressModel(env);
   const maxChars = getMaxChars(env);
   // 成本保险丝：中文在主流 tokenizer 下 ≲1 token/字，maxChars×1.2 足以写满目标区间；
   // 权威长度上限由 enforceMaxChars 的字符截断保证，与 tokenizer 无关。
@@ -468,7 +475,7 @@ async function callCompressModel(
     }
   }
 
-  const request = {
+  const request: OpenAIChatRequest = {
     model,
     messages: [{ role: "user", content: compressPrompt }],
     max_tokens: maxTokens,
@@ -477,24 +484,16 @@ async function callCompressModel(
     // qwen3.7-plus 默认开思考链，reasoning tokens 挤占 max_tokens 预算；
     // OpenRouter 统一 reasoning 参数关闭，enable_thinking 兜底直连 dashscope 风格上游
     reasoning: { enabled: false },
-    enable_thinking: false,
+    ...(model.startsWith("qwen/") ? { enable_thinking: false } : {}),
   };
 
-  const response = await callOpenAICompat(env, request as any);
-  if (!response.ok) {
-    throw new Error(`Compress model returned ${response.status}`);
+  let response: Response;
+  try {
+    response = await callOpenAICompat(env, request, signal);
+  } catch {
+    throw new CompressionFailure(signal.aborted ? "timeout" : "network");
   }
-
-  const data = await response.json() as any;
-  const text = data?.choices?.[0]?.message?.content;
-  if (typeof text !== "string" || !text.trim()) {
-    throw new Error("Compress model returned empty content");
-  }
-
-  const stripped = stripThinkingBlocks(text);
-  if (!stripped) {
-    throw new Error("Compress model returned only thinking content");
-  }
-
+  const stripped = stripThinkingBlocks(await readCompressionResult(response));
+  if (!stripped) throw new CompressionFailure("only thinking content");
   return enforceMaxChars(stripped, maxChars);
 }

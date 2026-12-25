@@ -183,7 +183,7 @@ function extractGeminiText(result: unknown): string {
   return "";
 }
 
-export async function callOpenAICompat(env: Env, body: OpenAIChatRequest): Promise<Response> {
+export async function callOpenAICompat(env: Env, body: OpenAIChatRequest, signal?: AbortSignal): Promise<Response> {
   const model = body.model;
 
   if (model && env.AI) {
@@ -230,6 +230,7 @@ export async function callOpenAICompat(env: Env, body: OpenAIChatRequest): Promi
 
   return fetch(getOpenAICompatUrl(env, model), {
     method: "POST",
+    signal,
     headers: buildOpenAICompatHeaders(env, model),
     body: JSON.stringify(body),
   });

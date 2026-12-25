@@ -408,7 +408,8 @@ export async function handleChatCompletions(
   if (provider === "anthropic" && compressResult?.failedSegment != null) {
     await invalidateHeartbeat(env, auth.profile.namespace, "compression failed");
     return openAiError(
-      "历史压缩失败，已暂停向 Claude 发送请求以避免高额费用。请检查压缩服务余额或状态后重试。",
+      "历史压缩失败，已暂停向 Claude 发送请求以避免高额费用。" +
+        (compressResult.failureHint ?? "请稍后重试。"),
       422, "history_compression_failed"
     );
   }
