@@ -1,9 +1,11 @@
 import { createMemory, getMemoryById, updateMemory } from "../db/memories";
 import { callOpenAICompat } from "../proxy/openaiAdapter";
-import type { Env, MemoryApiRecord, MemoryRecord, OpenAIChatRequest, OpenAIChatResponse } from "../types";
+import type { Env, MemoryApiRecord, MemoryRecord, MessageRecord, OpenAIChatRequest, OpenAIChatResponse } from "../types";
 import { deleteMemoryEmbedding, upsertMemoryEmbedding } from "./embedding";
 import type { ExtractedMemory } from "./extract";
 import { excludedFromMemory, memoryJsonOptions } from "./writePolicy";
+import { collectProgress, ordinaryTags, progressKey } from "./progress";
+import { editProgress } from "./progressStore";
 import { searchMemories } from "./search";
 
 const MERGE_CANDIDATE_TOP_K = 5;
@@ -27,6 +29,7 @@ interface PersistMemoryInput {
   memory: ExtractedMemory;
   source: string;
   sourceMessageIds: string[];
+  evidence?: MessageRecord;
 }
 
 function parseJsonArray(value: string | null): string[] {
@@ -144,7 +147,8 @@ function buildMergePrompt(input: { incoming: ExtractedMemory; candidates: Memory
     importance: candidate.importance,
     confidence: candidate.confidence,
     pinned: candidate.pinned || isMirrorRecord(candidate),
-    tags: candidate.tags,
+    tags: ordinaryTags(candidate.tags),
+    progress_key: progressKey(candidate.tags),
     score: candidate.score
   }));
 
@@ -154,6 +158,7 @@ function buildMergePrompt(input: { incoming: ExtractedMemory; candidates: Memory
     "",
     "规则：",
     "- 如果新记忆和旧记忆表达同一稳定事实/偏好且兼容，action=merge。",
+    "- 同一人同一目标的后续进展用 merge，意愿不等于行动。候选有 progress_key 时，content 只写用户确认的最新情况，程序会保留起点。不同人或目标分开。",
     "- 如果新记忆明确纠正旧记忆，例如\u201C之前说错了\u201D\u201C不是 X 是 Y\u201D\u201C改成 Y\u201D，action=supersede。",
     "- 如果不确定、只是主题相近、或会丢失细节，action=keep_both。",
     "- pinned=true 的候选记忆不能被 merge 或 supersede，只能 keep_both。",
@@ -233,6 +238,10 @@ async function findMergeCandidates(
   const incomingText = normalizeText(input.memory.content);
   return matches.filter((match) => {
     if (match.status !== "active") return false;
+    // Batch summaries cover many independent topics. They must never overwrite
+    // a plan or get folded into one by the incremental merge model.
+    if ((input.memory.type === "summary") !== (match.type === "summary")) return false;
+    if (progressKey(match.tags) && input.memory.type === "summary") return false;
     if (normalizeText(match.content) === incomingText) return true;
     return typeof match.score === "number" && match.score >= MERGE_SCORE_THRESHOLD;
   });
@@ -288,6 +297,22 @@ export async function persistMemoryWithMerge(
     return createNewMemory(env, input);
   }
 
+  const key = progressKey(target.tags);
+  if (key) {
+    // Reuse the existing explicit-request merge decision and original evidence.
+    // Never let a fallback correction supersede a tracked goal.
+    if (decision.action !== "merge" || !input.evidence || !input.memory.tags.includes("explicit-memory")) {
+      return createNewMemory(env, input);
+    }
+    const [stage] = collectProgress([{
+      target_id:target.id, progress_key:key, content:decision.content, source_message_ids:input.sourceMessageIds
+    }], [input.evidence]);
+    if (!stage) return createNewMemory(env, input);
+    const result = await editProgress(env, input.namespace, stage, target);
+    if (!result) throw new Error("Progress changed before explicit write; retry");
+    return result.saved;
+  }
+
   const existing = await getMemoryById(env, { namespace: input.namespace, id: target.id, strict: true });
   if (!existing || existing.namespace !== input.namespace || existing.status !== "active" ||
       existing.archived || existing.pinned || isMirrorRecord(existing) || !existing.id.startsWith("am-") ||
@@ -306,7 +331,7 @@ export async function persistMemoryWithMerge(
         content: decision.content,
         importance: Math.max(existing.importance, clampScore(decision.importance, input.memory.importance)),
         confidence: Math.max(existing.confidence, clampScore(decision.confidence, input.memory.confidence)),
-        tags: uniqueStrings([...parseJsonArray(existing.tags), ...input.memory.tags, ...(decision.tags ?? [])]),
+        tags: uniqueStrings([...parseJsonArray(existing.tags), ...input.memory.tags, ...ordinaryTags(decision.tags ?? [])]),
         sourceMessageIds: uniqueStrings([...parseJsonArray(existing.source_message_ids), ...input.sourceMessageIds])
       }
     });
@@ -324,7 +349,7 @@ export async function persistMemoryWithMerge(
         content: decision.content ?? input.memory.content,
         importance: clampScore(decision.importance, input.memory.importance),
         confidence: clampScore(decision.confidence, input.memory.confidence),
-        tags: uniqueStrings([...input.memory.tags, ...(decision.tags ?? [])])
+        tags: uniqueStrings([...input.memory.tags, ...ordinaryTags(decision.tags ?? [])])
       }
     });
 

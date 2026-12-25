@@ -82,6 +82,7 @@ export async function runMemoryMaintenance(
           namespace: message.namespace,
           memory,
           source: message.source,
+          evidence: currentBatch.find(row => row.id === memory.source_message_ids[0]),
           sourceMessageIds: memory.source_message_ids
         });
         if (!saved) throw new Error("Explicit memory write not confirmed");

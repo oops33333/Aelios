@@ -11,6 +11,7 @@ import { listMemories } from "../db/memories";
 import type { Env, InjectionMode, KeyProfile, MemoryApiRecord, OpenAIChatMessage, OpenAIChatRequest } from "../types";
 import { formatMemoryPromptLine } from "../utils/memoryPrompt";
 import { filterAndCompressMemoriesWithMeta } from "./filter";
+import { onePerGoal } from "./progress";
 import { searchMemories, toMemoryApiRecord } from "./search";
 
 const MAX_DYNAMIC_PROMPT_MEMORIES = 4;
@@ -88,7 +89,7 @@ async function listMemoriesForInjection(
     status: "active",
     limit: input.limit,
   });
-  return records.map((record) => toMemoryApiRecord(record));
+  return onePerGoal(records.map((record) => toMemoryApiRecord(record)));
 }
 
 function dedupeMemories(memories: MemoryApiRecord[]): MemoryApiRecord[] {

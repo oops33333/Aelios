@@ -1,3 +1,4 @@
+import { progressKey, progressTime } from "../memory/progress";
 import type { MemoryApiRecord } from "../types";
 
 const SHANGHAI_TIME_ZONE = "Asia/Shanghai";
@@ -15,7 +16,7 @@ type MemoryPromptRecord = Pick<
   MemoryApiRecord,
   "type" | "importance" | "content" | "created_at"
 > &
-  Partial<Pick<MemoryApiRecord, "pinned">>;
+  Partial<Pick<MemoryApiRecord, "pinned" | "tags">>;
 
 export interface FormatMemoryPromptLineOptions {
   includePinned?: boolean;
@@ -74,8 +75,8 @@ export function formatMemoryRecordedDate(value: unknown): string | null {
 }
 
 /**
- * Render one prompt-facing memory line. The date is the record creation date,
- * not a claim that the remembered event happened on that day.
+ * Date the latest user evidence for progress, or creation for ordinary records.
+ * Neither timestamp is a claim about when the event itself happened.
  */
 export function formatMemoryPromptLine(
   memory: MemoryPromptRecord,
@@ -83,6 +84,9 @@ export function formatMemoryPromptLine(
 ): string {
   const pinned = options.includePinned && memory.pinned ? "[pinned]" : "";
   const recordedDate = formatMemoryRecordedDate(memory.created_at);
-  const dateSuffix = recordedDate ? `（记录于${recordedDate}）` : "";
+  const at = memory.tags && progressKey(memory.tags) ? progressTime(memory.tags) : 0;
+  const mentioned = at && Number.isFinite(new Date(at).getTime())
+    ? formatMemoryRecordedDate(new Date(at).toISOString()) : null;
+  const dateSuffix = mentioned ? `（最近提及于${mentioned}）` : recordedDate ? `（记录于${recordedDate}）` : "";
   return `- [${memory.type}][importance=${memory.importance.toFixed(2)}]${pinned} ${memory.content}${dateSuffix}`;
 }

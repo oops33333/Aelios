@@ -1,3 +1,4 @@
+import { onePerGoal } from "./progress";
 import type { Env } from "../types";
 
 export interface McpMemoryInput {
@@ -244,7 +245,7 @@ export async function searchMcpMemories(
     if (item.namespace !== "default" && item.namespace !== "sweepy-mirror") continue;
     records.push(toView(item));
   }
-  return records.slice(0, limit);
+  return onePerGoal(records).slice(0, limit);
 }
 
 export async function createMcpMemory(

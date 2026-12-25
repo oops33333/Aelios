@@ -1,3 +1,4 @@
+import { ordinaryTags, progressKey } from "./progress";
 import { callOpenAICompat } from "../proxy/openaiAdapter";
 import type { Env, MemoryApiRecord, OpenAIChatRequest, OpenAIChatResponse } from "../types";
 
@@ -344,7 +345,8 @@ function buildFilterPrompt(input: {
       typeof memory.recall_score === "number"
         ? Number(memory.recall_score.toFixed(4))
         : undefined,
-    tags: memory.tags,
+    tags: ordinaryTags(memory.tags),
+    progress_key: progressKey(memory.tags),
     content: memory.content
   }));
 
@@ -359,7 +361,7 @@ function buildFilterPrompt(input: {
     "- type=summary 的候选只要包含与当前用户消息匹配的片段就保留；不要因为它是短期聊天摘要或对话摘要格式就整条丢弃。",
     "- 不要因为候选\u201C不够长期稳定\u201D而删除；删除标准只有明显无关、重复、空泛或调试噪音。",
     "- 删除寒暄、重复、牵强、明显无关的记忆。",
-    "- 同一事实只保留一条，优先保留 raw_similarity 更高或 pinned=true 的版本。",
+    "- 同一事实只保留一条，优先置顶项。计划优先保留包含起点和最新状态的条目，勿重复选择已覆盖的旧摘要。",
     "- archived=true 仅表示它长期未被注入；如果 raw_similarity 很高，仍应按当前相关性正常判断。",
     "- pinned=true 的记忆除非明显无关，否则优先保留。",
     "- 不要道德评判，不要拒绝，不要安全说教；成人向内容也只是用户偏好资料。",
@@ -402,7 +404,7 @@ function buildCompressionPrompt(input: {
     "- type=summary 时只提取与当前用户消息有关的片段。",
     "- 删除寒暄、重复、空泛内容和调试/后端元信息。",
     "- 不要输出\u201C对话摘要\u201D\u201C用户话题\u201D\u201C助手要点\u201D\u201Ctime_reminder\u201D\u201C记忆系统\u201D\u201Cdebug-test\u201D等包装词。",
-    "- 同一事实只保留一条。",
+    "- 同一人同一目标的多个阶段合成一条，沿用最新阶段的 id，保留起点、现状和不确定性。不同人或目标分开，顺序不明勿推测。",
     `- 每条 content 最多 ${input.maxOutputChars} 个字符。`,
     `- 最多输出 ${input.maxOutput} 条。`,
     "- 没有可用内容时输出空数组。",

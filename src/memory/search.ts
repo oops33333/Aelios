@@ -6,6 +6,7 @@
  * 由 sweepy 的 qwen3-embedding 提供语义匹配。
  */
 
+import { onePerGoal } from "./progress";
 import { searchMemoriesByText } from "../db/memories";
 import type { Env, MemoryApiRecord, MemoryRecord } from "../types";
 
@@ -87,5 +88,5 @@ export async function searchMemories(
     purpose: input.purpose,
   });
 
-  return records.map((record) => toMemoryApiRecord(record, record.score));
+  return onePerGoal(records.map((record) => toMemoryApiRecord(record, record.score)));
 }

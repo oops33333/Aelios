@@ -7,9 +7,17 @@ import type { ExtractedMemory } from "./extract";
 import { createMemory, getMemoryById, listMemories, searchMemoriesByText, updateMemory, type CreateMemoryInput } from "../db/memories";
 import { toMemoryApiRecord } from "./search";
 import { canonical, eligibleMessages, excludedFromMemory, explicitRequest, memoryText, writeOnce, memoryJsonOptions } from "./writePolicy";
+import {
+  collectProgress, digestContext, ordinaryTags, progressKey, progressPatch, type Progress
+} from "./progress";
+import { confirmProgress, editProgress } from "./progressStore";
+
+type DigestMemory = ExtractedMemory & { progress_key?: string };
 
 interface DigestMemoryUpdate {
   target_id: string;
+  progress_key?: string;
+  source_message_ids: string[];
   content?: string;
   type?: string;
   importance?: number;
@@ -30,7 +38,7 @@ interface DailyDigestResult {
   summary?: string;
   sections?: Array<{ heading?: string; content?: string }>;
   important_excerpts?: ImportantExcerpt[];
-  memories_to_add?: ExtractedMemory[];
+  memories_to_add?: DigestMemory[];
   memories_to_update?: DigestMemoryUpdate[];
 }
 
@@ -195,7 +203,7 @@ function extractJsonObject(text: string): unknown | null {
   }
 }
 
-function normalizeExtractedMemory(value: unknown): ExtractedMemory | null {
+function normalizeExtractedMemory(value: unknown): DigestMemory | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const content = readString(raw.content);
@@ -203,10 +211,11 @@ function normalizeExtractedMemory(value: unknown): ExtractedMemory | null {
 
   return {
     type: readString(raw.type) || "note",
+    progress_key: readString(raw.progress_key) ?? undefined,
     content,
     importance: clampScore(raw.importance, 0.7),
     confidence: clampScore(raw.confidence, 0.82),
-    tags: readStringArray(raw.tags),
+    tags: ordinaryTags(readStringArray(raw.tags)),
     source_message_ids: readStringArray(raw.source_message_ids)
   };
 }
@@ -235,7 +244,7 @@ function normalizeDigestResult(value: unknown): DailyDigestResult {
           {
             quote,
             reason: readString(record.reason) ?? undefined,
-            tags: readStringArray(record.tags),
+            tags: ordinaryTags(readStringArray(record.tags)),
             source_message_ids: readStringArray(record.source_message_ids)
           }
         ];
@@ -251,11 +260,13 @@ function normalizeDigestResult(value: unknown): DailyDigestResult {
         return [
           {
             target_id: targetId,
+            progress_key: readString(record.progress_key) ?? undefined,
+            source_message_ids: readStringArray(record.source_message_ids),
             content: readString(record.content) ?? undefined,
             type: readString(record.type) ?? undefined,
             importance: typeof record.importance === "number" ? clampScore(record.importance, 0.7) : undefined,
             confidence: typeof record.confidence === "number" ? clampScore(record.confidence, 0.82) : undefined,
-            tags: Array.isArray(record.tags) ? readStringArray(record.tags) : undefined
+            tags: Array.isArray(record.tags) ? ordinaryTags(readStringArray(record.tags)) : undefined
           }
         ];
       })
@@ -268,7 +279,7 @@ function normalizeDigestResult(value: unknown): DailyDigestResult {
     sections,
     important_excerpts,
     memories_to_add: Array.isArray(raw.memories_to_add)
-      ? raw.memories_to_add.flatMap((item): ExtractedMemory[] => {
+      ? raw.memories_to_add.flatMap((item): DigestMemory[] => {
           const memory = normalizeExtractedMemory(item);
           return memory ? [memory] : [];
         })
@@ -295,11 +306,10 @@ function formatExistingMemories(memories: MemoryApiRecord[]): string {
       content: truncate(memory.content, 260),
       importance: memory.importance,
       confidence: memory.confidence,
-      pinned: memory.pinned,
-      tags: memory.tags
-    })),
-    null,
-    2
+      pinned: memory.pinned || !memory.id.startsWith("am-") || memory.namespace === "sweepy-mirror",
+      tags: ordinaryTags(memory.tags),
+      progress_key: progressKey(memory.tags)
+    }))
   );
 }
 
@@ -335,7 +345,12 @@ function buildDigestPrompt(input: {
     "- sections 最多 5 段，每段有 heading 和 content。",
     `- important_excerpts 最多 ${input.excerptLimit} 条，quote 必须是值得保留的原文片段。`,
     "- memories_to_add 最多 12 条，每条要短、稳定、可复用。",
-    "- memories_to_update 只针对给出的旧记忆 id。",
+    "- memories_to_update 最多8条，只针对给出的旧记忆 id。新增和更新都附 source_message_ids。",
+    ...(input.recovery ? [] : [
+      "- 持续计划（含初次意愿、探索、搁置、完成）用 progress_key=当事人/具体目标，如 本人/学陶艺。键只用文字和数字，斜线分隔，不含阶段或日期。普通事实省略此字段。",
+      "- 同一人同一目标只更新原条，照抄旧键和 target_id，未标键的单一旧计划可补键。不同人、不同目标、仅话题相似要分开。勿改摘要、原文或置顶项。",
+      "- 进展的 content 只写用户确认的目标、最新情况及仍有效的条件，保留犹豫或改变，最多120字。程序保留起点。同批多阶段按顺序分别给出同键条目。仅引用用户原话的ID，助手建议不算。勿再另存原文或副本。"
+    ]),
     "- memories_to_delete 必须为空数组。",
     "",
     "输出 JSON 结构：",
@@ -355,6 +370,7 @@ function buildDigestPrompt(input: {
       memories_to_add: [
         {
           type: "project",
+          ...(input.recovery ? {} : {progress_key:"本人/改进记忆写入"}),
           content: "你正在简化 Aelios 的记忆写入策略。",
           importance: 0.86,
           confidence: 0.92,
@@ -362,10 +378,12 @@ function buildDigestPrompt(input: {
           source_message_ids: ["msg_x"]
         }
       ],
-      memories_to_update: [
+      memories_to_update: input.recovery ? [] : [
         {
-          target_id: "mem_x",
-          content: "更新后的旧记忆正文",
+          target_id: "am-x",
+          progress_key: "本人/学陶艺",
+          content: "你决定先读入门资料，再考虑是否报名。",
+          source_message_ids: ["msg_y"],
           type: "project",
           importance: 0.88,
           confidence: 0.9,
@@ -426,7 +444,7 @@ async function callDigestModel(
     const json = extractJsonObject(content);
     if (!json || typeof json !== "object" || Array.isArray(json)) return null;
     const raw = json as Record<string, unknown>;
-    if (!readString(raw.summary) && !Array.isArray(raw.memories_to_add) &&
+    if (!readString(raw.summary) && !Array.isArray(raw.memories_to_add) && !Array.isArray(raw.memories_to_update) &&
         !Array.isArray(raw.important_excerpts)) return null;
     for (const key of ["memories_to_add", "important_excerpts", "memories_to_update"]) {
       if (raw[key] !== undefined && !Array.isArray(raw[key])) return null;
@@ -459,6 +477,41 @@ async function addOnce(env: Env, known: Set<string>, input: CreateMemoryInput): 
   });
   known.add(text);
   return added;
+}
+
+async function saveProgress(
+  env: Env, namespace: string, stage: Progress, pool: MemoryApiRecord[], visible: MemoryApiRecord[]
+): Promise<"added" | "updated" | "skip"> {
+  const sameGoal = (row: MemoryApiRecord) => row.namespace === namespace && progressKey(row.tags) === stage.key;
+  const matches = pool.filter(sameGoal);
+  if (matches.length > 1) return "skip";
+  const original = stage.target ? visible.find(row => row.id === stage.target) : matches[0];
+  if (stage.target && (!original || (matches[0] && matches[0].id !== stage.target))) return "skip";
+  if (original) return (await editProgress(env, namespace, stage, original))?.changed ? "updated" : "skip";
+
+  // Reuse the normal pre-create search. An exact key beyond the prompt window
+  // can still be updated. Similarity alone never joins two goals.
+  const patch = progressPatch(stage);
+  const identity = JSON.stringify(["progress", stage.key, [...stage.refs].sort()]);
+  let edited = false;
+  const added = await writeOnce(env, namespace, identity, async () => {
+    const found = (await searchMemoriesByText(env, {
+      namespace, query:stage.key.split("/")[1] + " " + patch.content, limit:5, strict:true
+    })).map(row => toMemoryApiRecord(row));
+    const exact = found.filter(sameGoal);
+    if (exact.length) {
+      if (exact.length === 1) edited = !!(await editProgress(env, namespace, stage, exact[0]))?.changed;
+      return false;
+    }
+    if ([...pool, ...found].some(row => row.namespace === namespace && !progressKey(row.tags) &&
+        canonical(row.content) === canonical(patch.content))) return false;
+    const saved = await createMemory(env, {
+      namespace, type:"project", ...patch, importance:0.75, confidence:0.85, source:"daily_digest"
+    });
+    confirmProgress(saved, stage, patch.sourceMessageIds);
+    return true;
+  });
+  return added ? "added" : edited ? "updated" : "skip";
 }
 
 interface DigestOptions {
@@ -525,10 +578,13 @@ async function digestPage(
     }};
   }
   const contextLimit = readPositiveInt(env.DAILY_DIGEST_MEMORY_CONTEXT_LIMIT, DEFAULT_MEMORY_CONTEXT_LIMIT, 1000);
-  const existing = (await listMemories(env, {namespace, status:"active", limit:contextLimit, strict:true}))
+  const pool = (await listMemories(env, {
+    namespace, status:"active", limit:recovery ? contextLimit : Math.max(240, contextLimit), strict:true
+  }))
     .filter(row => row.status === "active" && !row.archived &&
       !excludedFromMemory(row.content) && (row.namespace === namespace || (namespace === "default" && row.namespace === "sweepy-mirror")))
     .map(row => toMemoryApiRecord(row));
+  const existing = digestContext(pool, messages, contextLimit);
   const excerptLimit = readPositiveInt(env.DAILY_DIGEST_EXCERPT_LIMIT, DEFAULT_EXCERPT_LIMIT, 20);
   const digest = await callDigestModel(env, buildDigestPrompt({
     dateLabel, startIso:range.startIso, endIso, messages, existingMemories:existing, excerptLimit, hasMore, recovery
@@ -538,7 +594,7 @@ async function digestPage(
     throw new Error("Daily digest model returned no usable result");
   }
 
-  const known = new Set(existing.map(row => canonical(row.content)));
+  const known = new Set(pool.map(row => canonical(row.content)));
   const messageIds = messages.map(m => m.id);
   const ids = new Set(messageIds);
   const summary = formatDailySummary(digest, dateLabel, messages);
@@ -547,7 +603,26 @@ async function digestPage(
     throw new Error("Unverified digest references; retry without moving the cursor");
   }
   let addedMemories = 0, savedExcerpts = 0, updatedMemories = 0;
-  for (const item of (digest.memories_to_add ?? []).slice(0, 12)) {
+  const additions = digest.memories_to_add ?? [];
+  const edits = (digest.memories_to_update ?? []).slice(0, 8).map(item => {
+    const target = existing.find(row => row.id === item.target_id);
+    return {...item, progress_key: item.progress_key ?? (target && progressKey(target.tags))};
+  });
+  const progress = recovery ? [] : collectProgress([...additions, ...edits], messages);
+  const progressRefs = new Set<string>();
+  const targets = new Set(progress.map(stage => stage.target));
+  for (const stage of progress) {
+    const result = await saveProgress(env, namespace, stage, pool, existing);
+    if (result === "added") addedMemories++;
+    if (result === "updated") updatedMemories++;
+    if (result !== "skip" || pool.some(row => row.namespace === namespace && progressKey(row.tags) === stage.key &&
+        stage.refs.every(id => row.source_message_ids.includes(id)))) {
+      for (const id of stage.refs) progressRefs.add(id);
+      known.add(canonical(stage.current));
+    }
+  }
+  for (const item of additions) {
+    if (item.progress_key) continue;
     const refs = uniqueStrings(item.source_message_ids.filter(id => ids.has(id)));
     if (await addOnce(env, known, {
       namespace, type:item.type, content:item.content, importance:item.importance, confidence:item.confidence,
@@ -558,6 +633,9 @@ async function digestPage(
     const quote = item.quote.trim();
     const refs = messages.filter(m => m.content.includes(quote)).map(m => m.id);
     if (!quote || !refs.length) continue;
+    if (refs.every(id => progressRefs.has(id)) &&
+        (messages.some(m => progressRefs.has(m.id) && m.content.trim() === quote) ||
+         progress.some(stage => stage.current.includes(quote)))) continue;
     if (await addOnce(env, known, {
       namespace, type:"excerpt", content:`【${dateLabel} 重要原文】\n${quote}`,
       tags:uniqueStrings(["important-excerpt", dateLabel, ...(item.tags ?? [])]),
@@ -566,15 +644,20 @@ async function digestPage(
   }
   // Never run historical edits or automatic deletion against the live library.
   if (!recovery) {
-    for (const item of (digest.memories_to_update ?? []).slice(0, 8)) {
+    for (const item of edits) {
+      if (item.progress_key || targets.has(item.target_id)) continue;
       const original = existing.find(row => row.id === item.target_id && row.namespace === namespace);
-      if (!original || original.pinned || !original.id.startsWith("am-") || !item.content) continue;
+      if (!original || original.pinned || !original.id.startsWith("am-") || !item.content ||
+          progressKey(original.tags)) continue;
       if (excludedFromMemory([item.content, item.type, ...(item.tags ?? [])].join(" "))) continue;
       const live = await getMemoryById(env, {namespace, id:original.id, strict:true});
       if (!live || live.id !== original.id || live.namespace !== namespace || live.status !== "active" ||
           live.pinned || live.archived || live.content !== original.content || live.updated_at !== original.updated_at) continue;
-      const {target_id, ...patch} = item;
-      await updateMemory(env, {namespace, id:target_id, patch});
+      const {target_id, progress_key: _key, source_message_ids, ...patch} = item;
+      const refs = source_message_ids.filter(id => ids.has(id));
+      await updateMemory(env, {namespace, id:target_id, patch:{
+        ...patch, ...(refs.length ? {sourceMessageIds:uniqueStrings([...original.source_message_ids,...refs])} : {})
+      }});
       updatedMemories++;
     }
     if (env.ENABLE_DAILY_SUMMARY_MEMORY === "true") {
